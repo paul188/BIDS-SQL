@@ -33,7 +33,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from db.db import async_session_maker, create_all_tables
-from db.models import BIDSDataset, BIDSObject, BIDSParticipant
+from db.models import BIDSDataset, BIDSObject, BIDSParticipant, dataset_type_of
 from rules import DEFAULT_BIDS_RULESET, BIDSRuleSet, RuleResult
 
 log = logging.getLogger(__name__)
@@ -196,11 +196,12 @@ async def upsert_dataset(
     `description` is the authoritative dict from pybids layout.description
     (or our own json.loads fallback if pybids is unavailable).
 
-    dataset_type is inferred from the path hierarchy ("raw" | "derivative").
+    dataset_type comes from the description's DatasetType, else from the
+    path (dataset_type_of).
     parent_id is resolved by looking up the parent's root_path in the DB.
     Validation columns are left untouched on update.
     """
-    dataset_type = "derivative" if "derivatives" in path.resolve().parts else "raw"
+    dataset_type = dataset_type_of(description, path.resolve()).value
     parent_path = _resolve_parent(path)
 
     parent_id = None

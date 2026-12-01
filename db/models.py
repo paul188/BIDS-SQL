@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from enum import Enum
 from functools import cached_property
+from pathlib import PurePath
 from typing import Dict, List, Optional
 from uuid import UUID, uuid4
 
@@ -13,6 +15,28 @@ from upath import UPath
 
 from db.base import Base
 from utils import BIDSMetadata
+
+
+class DatasetType(str, Enum):
+    """The kinds of dataset BIDS names in dataset_description.json (DatasetType)."""
+    RAW = "raw"
+    DERIVATIVE = "derivative"
+    STUDY = "study"
+
+
+def dataset_type_of(description: Optional[Dict], path: Optional[PurePath] = None) -> DatasetType:
+    """The dataset's DatasetType as its dataset_description.json states it.
+
+    Without a known value: derivative inside a derivatives/ folder, else raw
+    (the BIDS default). GeneratedBy does not decide: converters such as
+    heudiconv write it into raw datasets too.
+    """
+    stated = str((description or {}).get("DatasetType") or "").strip().lower()
+    if stated in {kind.value for kind in DatasetType}:
+        return DatasetType(stated)
+    if path is not None and "derivatives" in path.parts:
+        return DatasetType.DERIVATIVE
+    return DatasetType.RAW
 
 
 class BIDSDataset(Base):
@@ -34,7 +58,7 @@ class BIDSDataset(Base):
     # Metadata derived from description (for fast filtering)
     name: Mapped[str] = mapped_column(String(300), index=True)
     bids_version: Mapped[str] = mapped_column(Text)
-    dataset_type: Mapped[str] = mapped_column(String(50), default="raw", index=True)  # "raw" | "derivative"
+    dataset_type: Mapped[str] = mapped_column(String(50), default=DatasetType.RAW.value, index=True)  # dataset_type_of()
 
     # Self-referential parent/derivative hierarchy
     # A derivative dataset (e.g. derivatives/fmriprep/) points back to the
