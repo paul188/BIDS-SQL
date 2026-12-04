@@ -30,9 +30,16 @@ def test_diagnosis_has_its_own_longer_limit():
     assert values["extra"] == {"group": "y" * 201}
 
 
-def test_sex_is_read_before_gender_even_when_empty_as_before():
+def test_an_empty_sex_column_leaves_gender_to_fill_the_sex():
     row = {"participant_id": "sub-01", "sex": math.nan, "gender": "F"}
-    assert participant_values(row, ["participant_id", "sex", "gender"])["sex"] is None
+    assert participant_values(row, ["participant_id", "sex", "gender"])["sex"] == "F"
+
+
+def test_headers_match_whatever_their_case():
+    row = {"participant_id": "sub-01", "Age": "71", "Gender": "M", "Group": "PD"}
+    values = participant_values(row, list(row))
+    assert (values["age"], values["sex"], values["diagnosis"]) == (71.0, "M", None)
+    assert values["extra"] == {"Group": "PD"}
 
 
 def test_a_participant_id_longer_than_its_column_skips_the_row():
