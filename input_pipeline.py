@@ -34,6 +34,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from db.db import async_session_maker, create_all_tables
 from db.models import BIDSDataset, BIDSObject, BIDSParticipant, dataset_type_of
+from participant_columns import ParticipantColumn, age_value, split_row_with_headers
 from rules import DEFAULT_BIDS_RULESET, BIDSRuleSet, RuleResult
 
 log = logging.getLogger(__name__)
@@ -573,26 +574,6 @@ async def store_validation_result(session, dataset: BIDSDataset, result: dict) -
 
 # ─── Step 3c: participants.tsv indexing ──────────────────────────────────────
 
-# Known column names and how they map to BIDSParticipant columns
-_PARTICIPANT_COLUMN_MAP = {
-    "participant_id": "participant_id",
-    "age": "age",
-    "sex": "sex",
-    "gender": "sex",           # common alias
-    "handedness": "handedness",
-    "diagnosis": "diagnosis",
-    "group": "diagnosis",      # common alias
-    "pathology": "diagnosis",  # common alias
-}
-
-
-def _clean(val) -> str | None:
-    if val is None:
-        return None
-    s = str(val).strip()
-    return None if s.lower() in ("n/a", "nan", "", "none") else s
-
-
 def _max_length(column: str) -> int | None:
     """The length BIDSParticipant declares for a text column (None: no limit)."""
     return getattr(BIDSParticipant.__table__.c[column].type, "length", None)
@@ -616,29 +597,20 @@ def participant_values(row: dict, columns: list[str]) -> dict | None:
                     limit, participant_id)
         return None
 
-    age_raw = _clean(row.get("age"))
-    age: float | None = None
-    try:
-        age = float(age_raw) if age_raw is not None else None
-    except ValueError:
-        pass
-
-    extra = {col: _clean(row.get(col)) for col in columns if col not in _PARTICIPANT_COLUMN_MAP}
-    values: dict = {"participant_id": participant_id, "age": age}
-    for column in ("sex", "handedness", "diagnosis"):
-        # The first column that has the field at all, as `row.get("sex") or
-        # row.get("gender")` did (a pandas NaN counts).
-        source = next((col for col, target in _PARTICIPANT_COLUMN_MAP.items()
-                       if target == column and row.get(col)), None)
-        value = _clean(row.get(source)) if source else None
-        if value is not None and column == "diagnosis":
+    sources, extra = split_row_with_headers({col: row.get(col) for col in columns})
+    age_found = sources[ParticipantColumn.AGE]
+    values: dict = {"participant_id": participant_id, "age": age_value(age_found[1] if age_found else None)}
+    for column in (ParticipantColumn.SEX, ParticipantColumn.HANDEDNESS, ParticipantColumn.DIAGNOSIS):
+        found = sources[column]
+        value = found[1] if found else None
+        if value is not None and column is ParticipantColumn.DIAGNOSIS:
             value = value.lower()
-        limit = _max_length(column)
-        if value is not None and limit and len(value) > limit:
-            extra[source] = _clean(row.get(source))
+        limit = _max_length(column.value)
+        if found and value is not None and limit and len(value) > limit:
+            extra[found[0]] = found[1]
             value = None
-        values[column] = value
-    values["extra"] = {k: v for k, v in extra.items() if v is not None} or None
+        values[column.value] = value
+    values["extra"] = extra or None
     return values
 
 
