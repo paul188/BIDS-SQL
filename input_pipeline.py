@@ -22,6 +22,7 @@ The CLI entry point lives in cli.py.
 """
 
 import asyncio
+import json
 import logging
 import re
 import sys
@@ -34,7 +35,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from db.db import async_session_maker, create_all_tables
 from db.models import BIDSDataset, BIDSObject, BIDSParticipant, dataset_type_of
-from participant_columns import ParticipantColumn, age_value, split_row_with_headers
+from participant_columns import ParticipantColumn, age_unit, age_value, split_row_with_headers
 from rules import DEFAULT_BIDS_RULESET, BIDSRuleSet, RuleResult
 
 log = logging.getLogger(__name__)
@@ -579,7 +580,7 @@ def _max_length(column: str) -> int | None:
     return getattr(BIDSParticipant.__table__.c[column].type, "length", None)
 
 
-def participant_values(row: dict, columns: list[str]) -> dict | None:
+def participant_values(row: dict, columns: list[str], years_per_unit: float | None = 1.0) -> dict | None:
     """The BIDSParticipant values of one participants.tsv row; None without a
     participant_id, or when that is longer than its column.
 
@@ -599,7 +600,10 @@ def participant_values(row: dict, columns: list[str]) -> dict | None:
 
     sources, extra = split_row_with_headers({col: row.get(col) for col in columns})
     age_found = sources[ParticipantColumn.AGE]
-    values: dict = {"participant_id": participant_id, "age": age_value(age_found[1] if age_found else None)}
+    values: dict = {"participant_id": participant_id,
+                    "age": age_value(age_found[1] if age_found else None, years_per_unit)}
+    if age_found and values["age"] is None:
+        extra[age_found[0]] = age_found[1]   # "25-30", or a unit that is not known
     for column in (ParticipantColumn.SEX, ParticipantColumn.HANDEDNESS, ParticipantColumn.DIAGNOSIS):
         found = sources[column]
         value = found[1] if found else None
@@ -612,6 +616,16 @@ def participant_values(row: dict, columns: list[str]) -> dict | None:
         values[column.value] = value
     values["extra"] = extra or None
     return values
+
+
+def _participants_sidecar(dataset_path: Path) -> dict:
+    """participants.json of the dataset, {} when absent or unreadable."""
+    path = dataset_path / "participants.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 async def index_participants_tsv(session, dataset: BIDSDataset, dataset_path: Path) -> int:
@@ -635,9 +649,10 @@ async def index_participants_tsv(session, dataset: BIDSDataset, dataset_path: Pa
         log.warning("  [participants] %s has no participant_id column — skipped", tsv_path)
         return 0
 
+    years_per_unit = age_unit(_participants_sidecar(dataset_path))
     rows: list[dict] = []
     for _, row in df.iterrows():
-        values = participant_values(row.to_dict(), list(df.columns))
+        values = participant_values(row.to_dict(), list(df.columns), years_per_unit)
         if values is None:
             continue
         rows.append(dict(id=uuid4(), dataset_id=dataset.id, **values))

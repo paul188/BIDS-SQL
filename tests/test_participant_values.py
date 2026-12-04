@@ -45,3 +45,12 @@ def test_headers_match_whatever_their_case():
 def test_a_participant_id_longer_than_its_column_skips_the_row():
     assert participant_values({"participant_id": "sub-" + "1" * 60}, ["participant_id"]) is None
     assert participant_values({"participant_id": "  "}, ["participant_id"]) is None
+
+
+def test_ages_in_months_are_stored_in_years_and_unknown_units_kept():
+    row = {"participant_id": "sub-01", "Age": "6"}
+    assert participant_values(row, list(row), 1 / 12)["age"] == 0.5
+    values = participant_values(row, list(row), None)
+    assert values["age"] is None and values["extra"] == {"Age": "6"}
+    values = participant_values({"participant_id": "sub-01", "age": "25-30"}, ["participant_id", "age"])
+    assert values["age"] is None and values["extra"] == {"age": "25-30"}

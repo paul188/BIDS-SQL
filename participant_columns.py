@@ -16,6 +16,7 @@ o/y), and a case-blind match would add more of them to the diagnosis column.
 from __future__ import annotations
 
 import math
+import re
 from enum import Enum
 from typing import Dict, Mapping, Optional, Tuple
 
@@ -41,6 +42,10 @@ HEADERS: Dict[ParticipantColumn, Tuple[str, ...]] = {
 EXACT_ONLY = frozenset({"group"})
 
 _EMPTY = frozenset({"n/a", "nan", "", "none"})
+
+# Years per unit of an age column, as participants.json names the unit in
+# "Units" or in the "Description" ("Participant age (months)").
+_AGE_UNITS = (("year", 1.0), ("month", 1 / 12), ("week", 7 / 365.25), ("day", 1 / 365.25))
 
 
 def clean(value: object) -> Optional[str]:
@@ -102,12 +107,36 @@ def split_row_with_headers(row: Mapping[str, object]
     return {column: preferred(column) for column in ParticipantColumn}, extra
 
 
-def age_value(text: Optional[str]) -> Optional[float]:
-    """The age in years when the cell is a plain number, else None ("25-30", "adult")."""
-    if text is None:
+def age_value(text: Optional[str], years_per_unit: Optional[float] = 1.0) -> Optional[float]:
+    """The age in years when the cell is a plain number, else None ("25-30", "adult").
+
+    *years_per_unit* from age_unit(); None (a unit that is not a time) gives None.
+    """
+    if text is None or years_per_unit is None:
         return None
     try:
         age = float(text)
     except ValueError:
         return None
-    return age if math.isfinite(age) else None
+    return age * years_per_unit if math.isfinite(age) else None
+
+
+def age_unit(sidecar: Mapping[str, object]) -> Optional[float]:
+    """Years per unit of the age column described in participants.json.
+
+    1.0 when no unit is given (BIDS ages are in years); None when the unit is
+    one this does not know.
+    """
+    for header, entry in sidecar.items():
+        if column_of(str(header)) is not ParticipantColumn.AGE or not isinstance(entry, Mapping):
+            continue
+        units = str(entry.get("Units") or "").lower()
+        # In a description only "in months" / "(months)": "on the day of the scan" is no unit.
+        description = str(entry.get("Description") or "").lower()
+        for text, before in ((units, r"\b"), (description, r"(?:\bin\s+|\(\s*)")):
+            for unit, years in _AGE_UNITS:
+                if re.search(rf"{before}{unit}s?\b", text):
+                    return years
+        if units.strip():
+            return None
+    return 1.0
