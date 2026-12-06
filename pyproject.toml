@@ -25,7 +25,7 @@ dependencies = [
 # bare imports (from db.db import ..., from input_pipeline import ..., etc.)
 # continue to work unchanged.
 [tool.setuptools]
-py-modules = ["input_pipeline", "rules", "settings", "utils", "cli"]
+py-modules = ["input_pipeline", "participant_columns", "rules", "settings", "utils", "cli"]
 
 [tool.setuptools.packages.find]
 where = ["."]
