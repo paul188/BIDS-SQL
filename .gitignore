@@ -1,0 +1,23 @@
+# Environment: copy .env.example to .env and fill it in
+.env
+*.env
+!.env.example
+
+# Virtual environments
+.venv/
+venv*/
+*_venv/
+
+# Python caches and build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
