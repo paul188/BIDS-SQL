@@ -72,12 +72,66 @@ def _get_bids_layout(path: Path):
             "pybids is required for file-level indexing.\n"
             "  Install with: pip install pybids"
         )
+    from bids.exceptions import BIDSConflictingValuesError
+
     try:
-        return BIDSLayout(str(path), validate=False, derivatives=False, database_path=None)
+        try:
+            return BIDSLayout(str(path), validate=False, derivatives=False, database_path=None)
+        except BIDSConflictingValuesError:
+            # Valid BIDS that pybids refuses: see _column_descriptions_named_like_entities.
+            sidecars = _column_descriptions_named_like_entities(path)
+            if not sidecars:
+                raise
+            log.warning("  [pybids] %s: indexed without %d sidecar(s) that describe a column "
+                        "named like an entity: %s", path.name, len(sidecars), sidecars[:5])
+            from bids.layout.index import BIDSLayoutIndexer
+
+            return BIDSLayout(str(path), validate=False, derivatives=False, database_path=None,
+                              indexer=BIDSLayoutIndexer(validate=False,
+                                                        ignore=_ignore_patterns(sidecars)))
     except (ValueError, TypeError) as exc:
         raise RuntimeError(
             f"pybids failed to index '{path}': {exc}"
         ) from exc
+
+
+def _column_descriptions_named_like_entities(path: Path) -> list[str]:
+    """The JSON sidecars (paths from the dataset root) that describe a table
+    column named like a BIDS entity, e.g. {"subject": {"Description": ...}} in
+    an events.json.
+
+    The BIDS validator accepts these: a column description is not metadata of
+    the file. pybids 0.22 reads every sidecar key as metadata and stops with
+    BIDSConflictingValuesError when the key names an entity whose value in the
+    file name differs (ds008017, ds008037, ds008878 on OpenNeuro). Leaving out
+    just these sidecars loses their column descriptions and nothing else.
+    """
+    import json
+
+    from bids.layout.models import Config
+
+    entities = set(Config.load("bids").entities)
+    found = []
+    for sidecar in sorted(path.rglob("*.json")):
+        rel = sidecar.relative_to(path).as_posix()
+        if rel.startswith(("code/", "models/", "sourcedata/", "stimuli/", "derivatives/")):
+            continue
+        try:
+            content = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(content, dict) and any(
+                key in entities and isinstance(value, dict) for key, value in content.items()):
+            found.append(rel)
+    return found
+
+
+def _ignore_patterns(sidecars: list[str]) -> list:
+    """pybids' default ignore list plus these files."""
+    from bids.layout.validation import DEFAULT_LOCATIONS_TO_IGNORE
+
+    return [*DEFAULT_LOCATIONS_TO_IGNORE,
+            *(re.compile("^/" + re.escape(rel) + "$") for rel in sidecars)]
 
 
 # ─── Step 1 + 2: Discovery ────────────────────────────────────────────────────
@@ -532,6 +586,62 @@ _PARTICIPANT_COLUMN_MAP = {
 }
 
 
+def _clean(val) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return None if s.lower() in ("n/a", "nan", "", "none") else s
+
+
+def _max_length(column: str) -> int | None:
+    """The length BIDSParticipant declares for a text column (None: no limit)."""
+    return getattr(BIDSParticipant.__table__.c[column].type, "length", None)
+
+
+def participant_values(row: dict, columns: list[str]) -> dict | None:
+    """The BIDSParticipant values of one participants.tsv row; None without a
+    participant_id, or when that is longer than its column.
+
+    A sex, handedness or diagnosis longer than its column stays out of the
+    column and goes to `extra` under the participants.tsv column it came from,
+    so the row is still stored and nothing is cut ("A gender that is neither
+    exclusively male or exclusively female" in ds008065 is 63 characters).
+    """
+    participant_id = str(row.get("participant_id")).strip()
+    if not participant_id:
+        return None
+    limit = _max_length("participant_id")
+    if limit and len(participant_id) > limit:
+        log.warning("  [participants] participant_id longer than %d characters skipped: %.80s",
+                    limit, participant_id)
+        return None
+
+    age_raw = _clean(row.get("age"))
+    age: float | None = None
+    try:
+        age = float(age_raw) if age_raw is not None else None
+    except ValueError:
+        pass
+
+    extra = {col: _clean(row.get(col)) for col in columns if col not in _PARTICIPANT_COLUMN_MAP}
+    values: dict = {"participant_id": participant_id, "age": age}
+    for column in ("sex", "handedness", "diagnosis"):
+        # The first column that has the field at all, as `row.get("sex") or
+        # row.get("gender")` did (a pandas NaN counts).
+        source = next((col for col, target in _PARTICIPANT_COLUMN_MAP.items()
+                       if target == column and row.get(col)), None)
+        value = _clean(row.get(source)) if source else None
+        if value is not None and column == "diagnosis":
+            value = value.lower()
+        limit = _max_length(column)
+        if value is not None and limit and len(value) > limit:
+            extra[source] = _clean(row.get(source))
+            value = None
+        values[column] = value
+    values["extra"] = {k: v for k, v in extra.items() if v is not None} or None
+    return values
+
+
 async def index_participants_tsv(session, dataset: BIDSDataset, dataset_path: Path) -> int:
     """
     Parse participants.tsv from a dataset root and upsert rows into bids_participants.
@@ -554,49 +664,11 @@ async def index_participants_tsv(session, dataset: BIDSDataset, dataset_path: Pa
         return 0
 
     rows: list[dict] = []
-    known_cols = set(_PARTICIPANT_COLUMN_MAP.keys())
     for _, row in df.iterrows():
-        participant_id = str(row["participant_id"]).strip()
-        if not participant_id:
+        values = participant_values(row.to_dict(), list(df.columns))
+        if values is None:
             continue
-
-        def _clean(val) -> str | None:
-            if val is None:
-                return None
-            s = str(val).strip()
-            return None if s.lower() in ("n/a", "nan", "", "none") else s
-
-        age_raw = _clean(row.get("age"))
-        age: float | None = None
-        try:
-            age = float(age_raw) if age_raw is not None else None
-        except ValueError:
-            pass
-
-        sex = _clean(row.get("sex") or row.get("gender"))
-        handedness = _clean(row.get("handedness"))
-        diagnosis_raw = _clean(
-            row.get("diagnosis") or row.get("group") or row.get("pathology")
-        )
-        diagnosis = diagnosis_raw.lower() if diagnosis_raw else None
-
-        extra_cols = {
-            col: _clean(row.get(col))
-            for col in df.columns
-            if col not in known_cols
-        }
-        extra = {k: v for k, v in extra_cols.items() if v is not None} or None
-
-        rows.append(dict(
-            id=uuid4(),
-            dataset_id=dataset.id,
-            participant_id=participant_id,
-            age=age,
-            sex=sex,
-            handedness=handedness,
-            diagnosis=diagnosis,
-            extra=extra,
-        ))
+        rows.append(dict(id=uuid4(), dataset_id=dataset.id, **values))
 
     if not rows:
         return 0
